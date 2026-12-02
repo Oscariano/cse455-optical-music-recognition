@@ -1,0 +1,20 @@
+# Local environment
+.venv/
+
+# Runtime pipeline data. Keep the .gitkeep placeholders.
+captures/*
+!captures/.gitkeep
+slices/*
+!slices/.gitkeep
+output/*
+!output/.gitkeep
+checkpoints/*
+!checkpoints/.gitkeep
+data/camera-primus/
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/

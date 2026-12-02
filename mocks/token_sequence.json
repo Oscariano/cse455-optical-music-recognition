@@ -1,0 +1,37 @@
+{
+  "page_id": "cam_01",
+  "staves": [
+    {
+      "staff_index": 0,
+      "tokens": [
+        "clef-G2",
+        "keySignature-FM",
+        "timeSignature-4/4",
+        "note-F4_quarter",
+        "note-A4_eighth",
+        "note-C5_eighth",
+        "barline",
+        "note-Bb4_half",
+        "rest-half",
+        "barline"
+      ]
+    },
+    {
+      "staff_index": 1,
+      "tokens": [
+        "clef-F4",
+        "keySignature-BbM",
+        "timeSignature-3/4",
+        "note-Bb2_quarter.",
+        "note-C3_eighth",
+        "note-D3_quarter",
+        "barline",
+        "note-Eb3_quarter",
+        "tie",
+        "note-Eb3_quarter",
+        "note-F3_quarter",
+        "barline"
+      ]
+    }
+  ]
+}

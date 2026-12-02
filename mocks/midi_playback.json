@@ -1,0 +1,60 @@
+{
+  "midi_file_path": "mocks/sample.mid",
+  "tempo_bpm": 120,
+  "events": [
+    {
+      "pitch": 65,
+      "velocity": 90,
+      "start_sec": 0.0,
+      "duration_sec": 0.5
+    },
+    {
+      "pitch": 69,
+      "velocity": 90,
+      "start_sec": 0.5,
+      "duration_sec": 0.25
+    },
+    {
+      "pitch": 72,
+      "velocity": 90,
+      "start_sec": 0.75,
+      "duration_sec": 0.25
+    },
+    {
+      "pitch": 70,
+      "velocity": 90,
+      "start_sec": 1.0,
+      "duration_sec": 1.0
+    },
+    {
+      "pitch": 46,
+      "velocity": 90,
+      "start_sec": 3.0,
+      "duration_sec": 0.75
+    },
+    {
+      "pitch": 48,
+      "velocity": 90,
+      "start_sec": 3.75,
+      "duration_sec": 0.25
+    },
+    {
+      "pitch": 50,
+      "velocity": 90,
+      "start_sec": 4.0,
+      "duration_sec": 0.5
+    },
+    {
+      "pitch": 51,
+      "velocity": 90,
+      "start_sec": 4.5,
+      "duration_sec": 1.0
+    },
+    {
+      "pitch": 53,
+      "velocity": 90,
+      "start_sec": 5.5,
+      "duration_sec": 0.5
+    }
+  ]
+}

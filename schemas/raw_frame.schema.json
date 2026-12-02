@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "raw_frame.schema.json",
+  "title": "RawFrame",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["capture_id", "frame_path", "resolution", "is_mirrored"],
+  "properties": {
+    "capture_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "frame_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "resolution": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "oneOf": [
+        {
+          "prefixItems": [{ "const": 1280 }, { "const": 720 }]
+        },
+        {
+          "prefixItems": [{ "const": 1920 }, { "const": 1080 }]
+        }
+      ]
+    },
+    "is_mirrored": {
+      "type": "boolean",
+      "const": false
+    }
+  }
+}

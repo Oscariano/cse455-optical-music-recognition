@@ -1,0 +1,17 @@
+{
+  "page_id": "cam_01",
+  "staves": [
+    {
+      "staff_index": 0,
+      "image_path": "mocks/cam_01_staff_0.png",
+      "width": 1024,
+      "height": 128
+    },
+    {
+      "staff_index": 1,
+      "image_path": "mocks/cam_01_staff_1.png",
+      "width": 980,
+      "height": 128
+    }
+  ]
+}

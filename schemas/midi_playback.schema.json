@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "midi_playback.schema.json",
+  "title": "MidiPlayback",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["midi_file_path", "tempo_bpm", "events"],
+  "properties": {
+    "midi_file_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "tempo_bpm": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["pitch", "velocity", "start_sec", "duration_sec"],
+        "properties": {
+          "pitch": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 127
+          },
+          "velocity": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 127
+          },
+          "start_sec": {
+            "type": "number",
+            "minimum": 0
+          },
+          "duration_sec": {
+            "type": "number",
+            "exclusiveMinimum": 0
+          }
+        }
+      }
+    }
+  }
+}

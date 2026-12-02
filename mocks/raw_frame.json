@@ -1,0 +1,9 @@
+{
+  "capture_id": "cam_01",
+  "frame_path": "mocks/sample_webcam.png",
+  "resolution": [
+    1280,
+    720
+  ],
+  "is_mirrored": false
+}

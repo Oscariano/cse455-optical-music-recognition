@@ -1,0 +1,22 @@
+[project]
+name = "omr"
+version = "0.1.0"
+description = "Desktop webcam optical music recognition"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy",
+    "opencv-python",
+    "torch",
+    "mido",
+    "python-rtmidi",
+]
+
+[dependency-groups]
+dev = [
+    "jsonschema",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
