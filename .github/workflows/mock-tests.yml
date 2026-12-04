@@ -1,0 +1,36 @@
+name: mock tests
+
+on:
+  pull_request:
+    branches:
+      - develop
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mock-tests-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  mock-tests:
+    name: mock tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the pull request
+        uses: actions/checkout@v4
+
+      - name: Install system libraries for OpenCV
+        run: sudo apt-get update && sudo apt-get install -y libgl1 libglib2.0-0
+
+      - name: Install Python 3.12 and the locked environment
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Sync dependencies from uv.lock
+        run: uv sync --frozen --group dev
+
+      - name: Run the mock contract checks
+        run: uv run python scripts/validate_contracts.py
