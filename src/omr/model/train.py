@@ -6,15 +6,16 @@ calls ``build_vocab``, ``CameraPrimusDataset``, and ``collate_fn``.
 
 A batch mapping carries:
 
-- ``images``: ``(B, 1, 128, W)`` or ``(B, 128, W)``, uint8 white-255 or float ``[0, 1]``
+- ``images``: ``(B, 1, 128, W)`` or ``(B, 128, W)``, uint8 or float in 0–255 or ``[0, 1]``
 - ``widths``: unpadded pixel widths (aliases ``pixel_widths`` and ``input_lengths``)
 - ``targets``: concatenated token ids, blank excluded
 - ``target_lengths``: one length per staff
 
-Uint8 values are divided by 255. Each unpadded strip is augmented, the batch
-is padded with white again, and those pixel widths go into the CRNN so CTC
-time lengths stay ``width // 8``. Set ``shift_targets`` when Person 3's ids
-start at 0 so blank can stay at index 0. ``num_classes`` is the vocabulary
+Uint8 values, and float strips with any value above 1, are divided by 255.
+Floats already in ``[0, 1]`` stay unchanged. Each unpadded strip is augmented,
+the batch is padded with white again, and those pixel widths go into the CRNN
+so CTC time lengths stay ``width // 8``. Set ``shift_targets`` when Person 3's
+ids start at 0 so blank can stay at index 0. ``num_classes`` is the vocabulary
 size plus one.
 """
 
@@ -106,10 +107,12 @@ def save_checkpoint(path: str | Path, model: StaffRecognizer, itos: Sequence[str
         raise ValueError(f"itos[0] must be the CTC blank, got {label!r}")
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(f"{destination.name}.tmp")
     torch.save(
         {"state_dict": model.state_dict(), "num_classes": num_classes, "itos": tokens},
-        destination,
+        temporary,
     )
+    temporary.replace(destination)
 
 
 def load_checkpoint(
@@ -216,15 +219,19 @@ def run_epoch(
     device: str | torch.device | None = None,
     batch_size: int = 8,
     shift_targets: bool = False,
+    num_workers: int = 0,
 ) -> EpochMetrics:
     """Run one epoch. Pass an optimizer to train; omit it to evaluate.
 
     ``dataset`` is any map-style dataset. ``collate_fn`` produces the batch
     contract documented on this module. Validation decodes with greedy CTC.
-    Augmentation runs only while training.
+    Augmentation runs only while training. ``num_workers`` is forwarded to the
+    loader; the default keeps image decoding on the training process.
     """
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+    if num_workers < 0:
+        raise ValueError(f"num_workers must be >= 0, got {num_workers}")
     training = optimizer is not None
     if device is None:
         torch_device = next(model.parameters()).device
@@ -232,18 +239,28 @@ def run_epoch(
         torch_device = torch.device(device)
     model.to(torch_device)
     model.train(training)
+    loader_kwargs: dict = {}
+    if num_workers > 0:
+        # Spawn avoids OpenCV and CUDA deadlocks after the parent has imported both.
+        loader_kwargs["multiprocessing_context"] = "spawn"
+        loader_kwargs["persistent_workers"] = True
+        loader_kwargs["worker_init_fn"] = _loader_worker_init
     loader = DataLoader(
         dataset,
         batch_size=batch_size,
         shuffle=training,
-        num_workers=0,
+        num_workers=num_workers,
         collate_fn=collate_fn,
+        pin_memory=torch_device.type == "cuda",
+        **loader_kwargs,
     )
     loss_total = 0.0
     sample_total = 0
     references: list[list[int]] = []
     hypotheses: list[list[int]] = []
+    step = 0
     for batch in loader:
+        step += 1
         prepared = prepare_batch(
             batch,
             augment=augment if training else None,
@@ -277,6 +294,9 @@ def run_epoch(
         sample_total += count
         references.extend(_split_targets(prepared["targets"], prepared["target_lengths"]))
         hypotheses.extend(greedy_decode(output.log_probs.detach(), output.input_lengths.detach()))
+        if step % 250 == 0:
+            phase = "train" if training else "eval"
+            print(f"  {phase} step {step} loss={loss_value:.4f}", flush=True)
     mean_loss = loss_total / sample_total if sample_total else 0.0
     return EpochMetrics(mean_loss, symbol_error_rate(references, hypotheses))
 
@@ -299,6 +319,13 @@ def main(argv: list[str] | None = None) -> None:
         split: CameraPrimusDataset(args.root, vocab, split=split)
         for split in ("train", "val", "test")
     }
+    print(
+        f"device={device} epochs={args.epochs} batch_size={args.batch_size} "
+        f"workers={args.workers} classes={len(itos)} "
+        f"train={len(datasets['train'])} val={len(datasets['val'])} test={len(datasets['test'])}",
+        flush=True,
+    )
+    best_val_ser = float("inf")
     for epoch in range(1, args.epochs + 1):
         train_metrics = run_epoch(
             model,
@@ -309,6 +336,7 @@ def main(argv: list[str] | None = None) -> None:
             device=device,
             batch_size=args.batch_size,
             shift_targets=shift_targets,
+            num_workers=args.workers,
         )
         val_metrics = run_epoch(
             model,
@@ -317,13 +345,18 @@ def main(argv: list[str] | None = None) -> None:
             device=device,
             batch_size=args.batch_size,
             shift_targets=shift_targets,
+            num_workers=args.workers,
         )
         print(
             f"epoch {epoch}/{args.epochs} "
             f"train_loss={train_metrics.loss:.4f} train_ser={train_metrics.ser:.4f} "
-            f"val_loss={val_metrics.loss:.4f} val_ser={val_metrics.ser:.4f}"
+            f"val_loss={val_metrics.loss:.4f} val_ser={val_metrics.ser:.4f}",
+            flush=True,
         )
-        save_checkpoint(args.checkpoint, model, itos)
+        if val_metrics.ser < best_val_ser:
+            best_val_ser = val_metrics.ser
+            save_checkpoint(args.checkpoint, model, itos)
+    model, itos = load_checkpoint(args.checkpoint, device=device)
     test_metrics = run_epoch(
         model,
         datasets["test"],
@@ -331,10 +364,12 @@ def main(argv: list[str] | None = None) -> None:
         device=device,
         batch_size=args.batch_size,
         shift_targets=shift_targets,
+        num_workers=args.workers,
     )
     print(
         f"test_loss={test_metrics.loss:.4f} test_ser={test_metrics.ser:.4f} "
-        f"checkpoint={args.checkpoint}"
+        f"best_val_ser={best_val_ser:.4f} checkpoint={args.checkpoint}",
+        flush=True,
     )
 
 
@@ -352,6 +387,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=0,
+        help="DataLoader worker processes (default: 0, decode on the training process)",
+    )
     parser.add_argument("--lr", type=float, default=BASE_LR)
     parser.add_argument("--checkpoint", default=DEFAULT_CHECKPOINT)
     parser.add_argument("--device", default="cpu")
@@ -360,6 +401,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         parser.error(f"epochs must be >= 1, got {args.epochs}")
     if args.batch_size < 1:
         parser.error(f"batch_size must be >= 1, got {args.batch_size}")
+    if args.workers < 0:
+        parser.error(f"workers must be >= 0, got {args.workers}")
     if args.lr <= 0:
         parser.error(f"lr must be positive, got {args.lr}")
     return args
@@ -488,11 +531,21 @@ def _as_image_batch(images) -> torch.Tensor:
     raise ValueError(f"expected a batch of staff images, got rank {images.ndim}")
 
 
+def _loader_worker_init(_worker_id: int) -> None:
+    """Keep OpenCV from starting a thread pool inside each DataLoader worker."""
+    import cv2
+
+    cv2.setNumThreads(0)
+    torch.set_num_threads(1)
+
+
 def _to_unit_float(strip: torch.Tensor) -> torch.Tensor:
     floated = strip.detach().to(dtype=torch.float32, copy=True)
-    if strip.is_floating_point():
-        return floated
-    return floated.div_(255)
+    # Person 3's collate is float32 in 0–255 (white pad 255). Unit-interval
+    # floats, including the 0.25 fixture, must stay unchanged.
+    if not strip.is_floating_point() or bool(floated.max() > 1):
+        floated.div_(255)
+    return floated
 
 
 if __name__ == "__main__":

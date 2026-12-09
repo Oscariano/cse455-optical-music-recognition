@@ -232,6 +232,30 @@ class PrepareBatchTest(unittest.TestCase):
         )
         self.assertTrue(torch.allclose(prepared["images"], torch.full((1, 1, 128, 16), 0.25)))
 
+    def test_float32_collate_scales_255_range_and_white_pad(self) -> None:
+        images = torch.full((2, 1, 128, 40), 255.0, dtype=torch.float32)
+        images[0, :, :, :16] = 200
+        images[1, :, :, :28] = 10
+        images[1, 0, 64, 4] = 255
+        prepared = prepare_batch(
+            {
+                "images": images,
+                "input_lengths": [24, 32],
+                "targets": torch.tensor([1, 2, 1]),
+                "target_lengths": [2, 1],
+            }
+        )
+        self.assertEqual(prepared["images"].dtype, torch.float32)
+        self.assertEqual(tuple(prepared["images"].shape), (2, 1, 128, 32))
+        self.assertGreaterEqual(float(prepared["images"].min()), 0.0)
+        self.assertLessEqual(float(prepared["images"].max()), 1.0)
+        self.assertTrue(
+            torch.allclose(prepared["images"][0, :, :, :16], torch.full((1, 128, 16), 200 / 255))
+        )
+        self.assertTrue(torch.equal(prepared["images"][0, :, :, 16:], torch.ones(1, 128, 16)))
+        self.assertAlmostEqual(float(prepared["images"][1, 0, 0, 0]), 10 / 255)
+        self.assertEqual(float(prepared["images"][1, 0, 64, 4]), 1.0)
+
     def test_input_lengths_alias_and_zero_based_shift(self) -> None:
         images = torch.full((1, 1, 128, 16), 255, dtype=torch.uint8)
         prepared = prepare_batch(
