@@ -239,6 +239,29 @@ class FindStavesTest(unittest.TestCase):
     def test_blank_page_has_no_staves(self) -> None:
         blank = np.full((720, 1280), 255, dtype=np.uint8)
         self.assertEqual(find_staves(blank), [])
+
+    def test_perspective_page_keeps_every_staff(self) -> None:
+        """Staff lines that fan out still come back as separate staves, top to bottom.
+
+        A horizontal projection of this warp finds nothing, because no staff is level.
+        """
+        page = synthetic.draw_page(staff_tops=(100, 240, 380, 520), space=14, left=90, right=1180)
+        height, width = page.image.shape
+        source = np.float32([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]])
+        dest = np.float32([[40, 10], [width - 40, 70], [width - 20, height - 10], [20, height - 40]])
+        warped = cv2.warpPerspective(
+            page.image,
+            cv2.getPerspectiveTransform(source, dest),
+            (width, height),
+            flags=cv2.INTER_CUBIC,
+            borderValue=255,
+        )
+        boxes = find_staves(warped)
+        self.assertGreaterEqual(len(boxes), 3)
+        self.assertLessEqual(len(boxes), 4)
+        tops = [box.reading_top() for box in boxes]
+        self.assertEqual(tops, sorted(tops))
+        self.assertTrue(any(abs(box.angle) > 1 for box in boxes))
  
  
 class CropStaffTest(unittest.TestCase):

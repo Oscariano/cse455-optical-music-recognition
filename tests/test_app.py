@@ -105,6 +105,37 @@ class CaptureTests(unittest.TestCase):
     def test_contract_sizes_are_kept(self) -> None:
         frame = np.zeros((1080, 1920, 3), np.uint8)
         self.assertIs(to_contract_size(frame), frame)
+        small = np.zeros((720, 1280, 3), np.uint8)
+        self.assertIs(to_contract_size(small), small)
+
+    def test_odd_aspect_is_letterboxed_not_stretched(self) -> None:
+        frame = np.full((480, 640, 3), 10, np.uint8)
+        sized = to_contract_size(frame)
+        self.assertEqual(sized.shape[:2], (720, 1280))
+        self.assertTrue(np.all(sized[:, 0] == 255))
+        self.assertTrue(np.all(sized[:, -1] == 255))
+        self.assertTrue(np.all(sized[:, 200:1000] == 10))
+
+    def test_portrait_page_keeps_every_staff(self) -> None:
+        import sys
+
+        from omr.cv.slicer import find_staves
+
+        sys.path.insert(0, str(ROOT / "tests"))
+        import synthetic
+
+        page = synthetic.draw_page(
+            width=900,
+            height=1400,
+            staff_tops=(140, 340, 540, 740, 940, 1140),
+            space=18,
+            left=70,
+            right=830,
+        )
+        sized = to_contract_size(cv2.cvtColor(page.image, cv2.COLOR_GRAY2BGR))
+        self.assertEqual(sized.shape[:2], (1080, 1920))
+        gray = cv2.cvtColor(sized, cv2.COLOR_BGR2GRAY)
+        self.assertEqual(len(find_staves(gray)), 6)
 
     def test_guide_overlay_keeps_the_frame_size(self) -> None:
         frame = np.full((720, 1280, 3), 128, np.uint8)
@@ -112,6 +143,9 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(view.shape, frame.shape)
         x0, y0, x1, y1 = guide_box(1280, 720)
         self.assertTrue(0 < x0 < x1 < 1280 and 0 < y0 < y1 < 720)
+        # Tall enough for a page of staves. The old box was only ~46% of the frame.
+        self.assertGreater(y1 - y0, 500)
+        self.assertGreater(x1 - x0, 1000)
 
 
 class PipelineTests(unittest.TestCase):

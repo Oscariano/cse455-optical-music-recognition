@@ -99,7 +99,7 @@ class BlurryFrameError(ValueError):
  
  
 class NoStavesFoundError(ValueError):
-    """No 5-line staff was found. Person 4 should ask the user to hold 1-2 staves inside the guide box."""
+    """No 5-line staff was found. Person 4 should ask the user to fit the page inside the guide box."""
  
  
 @dataclass
@@ -230,16 +230,22 @@ def estimate_skew(gray: np.ndarray, max_deg: float = MAX_SKEW_DEG) -> float:
     return round(float(best), 2)
  
  
-def rotate_white(gray: np.ndarray, angle: float) -> np.ndarray:
-    """Rotate by ``angle`` degrees (counter-clockwise), growing the canvas so no
-    corner is cut off and filling the new area with white."""
-    height, width = gray.shape
+def _rotation(shape: tuple[int, int], angle: float) -> tuple[np.ndarray, int, int]:
+    """Same matrix as ``rotate_white``: counter-clockwise, canvas grown to fit."""
+    height, width = shape
     matrix = cv2.getRotationMatrix2D((width / 2, height / 2), angle, 1.0)
     cos, sin = abs(matrix[0, 0]), abs(matrix[0, 1])
     new_width = int(np.ceil(height * sin + width * cos))
     new_height = int(np.ceil(height * cos + width * sin))
     matrix[0, 2] += new_width / 2 - width / 2
     matrix[1, 2] += new_height / 2 - height / 2
+    return matrix, new_width, new_height
+
+
+def rotate_white(gray: np.ndarray, angle: float) -> np.ndarray:
+    """Rotate by ``angle`` degrees (counter-clockwise), growing the canvas so no
+    corner is cut off and filling the new area with white."""
+    matrix, new_width, new_height = _rotation(gray.shape, angle)
     return cv2.warpAffine(
         gray,
         matrix,
@@ -290,12 +296,22 @@ class StaffBox:
     """Where one staff sits in the cleaned frame.
  
     ``line_rows`` are the five staff-line centres, top to bottom. ``x0`` and
-    ``x1`` are the leftmost and rightmost columns the lines cover.
+    ``x1`` are the leftmost and rightmost columns the lines cover. ``angle``
+    is the rotation (counter-clockwise degrees) that levels this staff;
+    ``line_rows`` live in that rotated image. ``anchor_top`` and
+    ``anchor_bottom`` are the staff's rows in the unrotated image, used to
+    order staves when each one was levelled on its own.
     """
  
     line_rows: list[float]
     x0: int
     x1: int
+    angle: float = 0.0
+    anchor_top: float | None = None
+    anchor_bottom: float | None = None
+
+    def reading_top(self) -> float:
+        return self.top if self.anchor_top is None else self.anchor_top
  
     @property
     def top(self) -> float:
@@ -439,27 +455,237 @@ def _find_staves_at_scale(gray: np.ndarray) -> list[StaffBox]:
     return boxes
  
  
+def _segment_lines(gray: np.ndarray) -> list[dict]:
+    """Long near-horizontal strokes, including ones a few degrees off level.
+ 
+    A photographed page is not one rotation: each staff sits at its own angle.
+    The horizontal projection only sees the staff that global deskew levelled.
+    """
+    edges = cv2.Canny(gray, 40, 120)
+    min_len = max(40, gray.shape[1] // 30)
+    raw = cv2.HoughLinesP(
+        edges, 1, np.pi / 180, threshold=50, minLineLength=min_len, maxLineGap=20
+    )
+    if raw is None:
+        return []
+    segments = []
+    for x1, y1, x2, y2 in raw.reshape(-1, 4):
+        x1, y1, x2, y2 = (float(value) for value in (x1, y1, x2, y2))
+        angle = float(np.degrees(np.arctan2(y2 - y1, x2 - x1)))
+        if angle > 90:
+            angle -= 180
+        elif angle < -90:
+            angle += 180
+        if abs(angle) > 18:
+            continue
+        if x1 > x2:
+            x1, x2, y1, y2 = x2, x1, y2, y1
+        length = float(np.hypot(x2 - x1, y2 - y1))
+        segments.append((angle, x1, y1, x2, y2, length))
+
+    lines: list[dict] = []
+    for angle, x1, y1, x2, y2, length in sorted(segments, key=lambda item: -item[-1]):
+        mid_x = (x1 + x2) / 2
+        mid_y = (y1 + y2) / 2
+        best: dict | None = None
+        best_dy = 5.0
+        for line in lines:
+            predicted = line["intercept"] + line["slope"] * mid_x
+            if abs(angle - line["ang"]) > 3.0 or abs(mid_y - predicted) >= best_dy:
+                continue
+            best_dy = abs(mid_y - predicted)
+            best = line
+        if best is None:
+            slope = (y2 - y1) / max(1.0, x2 - x1)
+            lines.append(
+                {
+                    "ang": angle,
+                    "slope": slope,
+                    "intercept": y1 - slope * x1,
+                    "len": length,
+                    "x0": x1,
+                    "x1": x2,
+                    "pts": [(x1, y1), (x2, y2)],
+                }
+            )
+            continue
+        best["pts"].extend(((x1, y1), (x2, y2)))
+        best["len"] += length
+        best["x0"] = min(best["x0"], x1)
+        best["x1"] = max(best["x1"], x2)
+        xs = np.array([point[0] for point in best["pts"]], dtype=np.float64)
+        ys = np.array([point[1] for point in best["pts"]], dtype=np.float64)
+        slope, intercept = np.polyfit(xs, ys, 1)
+        best["slope"] = float(slope)
+        best["intercept"] = float(intercept)
+        best["ang"] = float(np.degrees(np.arctan(slope)))
+
+    width = gray.shape[1]
+    strong = []
+    for line in lines:
+        if line["len"] < width * 0.18 and line["x1"] - line["x0"] < width * 0.35:
+            continue
+        line["ymid"] = line["intercept"] + line["slope"] * (width / 2)
+        strong.append(line)
+    strong.sort(key=lambda line: line["ymid"])
+    merged: list[dict] = []
+    for line in strong:
+        if (
+            merged
+            and abs(line["ymid"] - merged[-1]["ymid"]) <= 3.5
+            and abs(line["ang"] - merged[-1]["ang"]) <= 4
+        ):
+            keep = merged[-1] if merged[-1]["len"] >= line["len"] else line
+            drop = line if keep is merged[-1] else merged[-1]
+            keep["x0"] = min(keep["x0"], drop["x0"])
+            keep["x1"] = max(keep["x1"], drop["x1"])
+            keep["len"] += drop["len"]
+            merged[-1] = keep
+        else:
+            merged.append(line)
+    return merged
+
+
+def _even_gaps(rows: list[float]) -> bool:
+    gaps = np.diff(rows)
+    if len(gaps) != 4 or np.any(gaps <= 0):
+        return False
+    median = float(np.median(gaps))
+    return median >= MIN_LINE_GAP and bool(np.all(np.abs(gaps - median) <= GAP_TOLERANCE * median))
+
+
+def _line_is_ink(gray: np.ndarray, line: dict, paper: float) -> bool:
+    """A staff line is darker than the paper, not the bright edge of the frame."""
+    height, width = gray.shape
+    samples = np.linspace(max(0.0, line["x0"]), min(width - 1.0, line["x1"]), 24)
+    values = []
+    for x in samples:
+        y = int(round(line["slope"] * x + line["intercept"]))
+        xi = int(round(x))
+        if 0 <= y < height and 0 <= xi < width:
+            values.append(int(gray[y, xi]))
+    return len(values) >= 12 and float(np.median(values)) <= paper - 40
+
+
+def _slanted_staves(gray: np.ndarray) -> list[StaffBox]:
+    """Staves whose lines share an angle, levelled one staff at a time."""
+    lines = _segment_lines(gray)
+    boxes: list[StaffBox] = []
+    index = 0
+    width = gray.shape[1]
+    paper = float(np.percentile(gray, 70))
+    while index + 5 <= len(lines):
+        group = lines[index : index + 5]
+        ys = [line["ymid"] for line in group]
+        gaps = np.diff(ys)
+        median = float(np.median(gaps))
+        angles = [line["ang"] for line in group]
+        overlap = min(line["x1"] for line in group) - max(line["x0"] for line in group)
+        even = median >= MIN_LINE_GAP and np.all(np.abs(gaps - median) <= GAP_TOLERANCE * median)
+        long_enough = overlap >= max(80.0, width * 0.28)
+        ink = all(_line_is_ink(gray, line, paper) for line in group)
+        if not even or not long_enough or not ink or max(angles) - min(angles) > 6:
+            index += 1
+            continue
+        box = _box_from_lines(gray, group)
+        if box is not None and _even_gaps(box.line_rows):
+            boxes.append(box)
+        index += 5
+    return boxes
+
+
+def _box_from_lines(gray: np.ndarray, group: list[dict]) -> StaffBox | None:
+    anchor_top = float(group[0]["ymid"])
+    anchor_bottom = float(group[-1]["ymid"])
+    space = (anchor_bottom - anchor_top) / 4
+    shared_x0 = max(line["x0"] for line in group)
+    shared_x1 = min(line["x1"] for line in group)
+    if shared_x1 - shared_x0 < MIN_STAFF_WIDTH_SPACES * max(space, 1.0):
+        return None
+    # Image y grows downward, so a line that falls to the right is levelled
+    # by a positive (counter-clockwise) rotation.
+    angle = float(np.median([line["ang"] for line in group]))
+    if abs(angle) < 0.8:
+        return StaffBox(
+            line_rows=[float(line["ymid"]) for line in group],
+            x0=int(np.floor(shared_x0)),
+            x1=int(np.ceil(shared_x1)),
+            anchor_top=anchor_top,
+            anchor_bottom=anchor_bottom,
+        )
+    matrix, _, _ = _rotation(gray.shape, angle)
+    rows: list[float] = []
+    warped_x: list[np.ndarray] = []
+    for line in group:
+        samples = [
+            (float(x), float(line["slope"] * x + line["intercept"]))
+            for x in np.linspace(shared_x0, shared_x1, 12)
+        ]
+        points = np.array(samples, dtype=np.float32).reshape(-1, 1, 2)
+        warped = cv2.transform(points, matrix).reshape(-1, 2)
+        rows.append(float(np.median(warped[:, 1])))
+        warped_x.append(warped[:, 0])
+    order = np.argsort(rows)
+    return StaffBox(
+        line_rows=[rows[int(i)] for i in order],
+        x0=int(np.floor(min(float(np.min(xs)) for xs in warped_x))),
+        x1=int(np.ceil(max(float(np.max(xs)) for xs in warped_x))),
+        angle=angle,
+        anchor_top=anchor_top,
+        anchor_bottom=anchor_bottom,
+    )
+
+
+def _overlaps_staff(candidate: StaffBox, boxes: list[StaffBox]) -> bool:
+    top = candidate.reading_top()
+    bottom = candidate.anchor_bottom if candidate.anchor_bottom is not None else candidate.bottom
+    for box in boxes:
+        other_top = box.reading_top()
+        other_bottom = box.anchor_bottom if box.anchor_bottom is not None else box.bottom
+        pad = max(4.0, (other_bottom - other_top) / 4)
+        if top < other_bottom + pad and bottom > other_top - pad:
+            return True
+    return False
+
+
 def find_staves(gray: np.ndarray) -> list[StaffBox]:
-    """Locate every 5-line staff in a cleaned, level frame, top to bottom.
+    """Locate every 5-line staff in a cleaned frame, top to bottom.
  
     Detection runs on a copy resized so the staff space is ``TARGET_SPACE``
-    pixels. The returned boxes are in the original image's coordinates.
+    pixels. Staves that are still tilted after the page deskew (a screen
+    photographed at an angle) are found from their own line angle and
+    levelled individually. Boxes from the level pass stay in the original
+    image's coordinates.
     """
     space = estimate_staff_space(gray)
     scale = 1.0 if space is None else float(np.clip(TARGET_SPACE / space, MIN_SCALE, MAX_SCALE))
     if abs(scale - 1.0) < 0.05:
-        return _find_staves_at_scale(gray)
- 
-    interpolation = cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA
-    work = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=interpolation)
-    return [
-        StaffBox(
-            line_rows=[row / scale for row in box.line_rows],
-            x0=int(round(box.x0 / scale)),
-            x1=int(round(box.x1 / scale)),
-        )
-        for box in _find_staves_at_scale(work)
-    ]
+        boxes = _find_staves_at_scale(gray)
+    else:
+        interpolation = cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA
+        work = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=interpolation)
+        boxes = [
+            StaffBox(
+                line_rows=[row / scale for row in box.line_rows],
+                x0=int(round(box.x0 / scale)),
+                x1=int(round(box.x1 / scale)),
+            )
+            for box in _find_staves_at_scale(work)
+        ]
+    reference = float(np.median([box.space for box in boxes])) if boxes else None
+    for extra in _slanted_staves(gray):
+        if reference is not None:
+            extra_space = (
+                (extra.anchor_bottom - extra.anchor_top) / 4
+                if extra.anchor_bottom is not None
+                else extra.space
+            )
+            if not 0.6 * reference <= extra_space <= 1.45 * reference:
+                continue
+        if not _overlaps_staff(extra, boxes):
+            boxes.append(extra)
+    boxes.sort(key=lambda box: box.reading_top())
+    return boxes
  
  
 def level_staff(canvas: np.ndarray, max_deg: float = LOCAL_SKEW_MAX_DEG) -> np.ndarray:
@@ -536,14 +762,31 @@ def whiten_paper(strip: np.ndarray, paper_percentile: float = PAPER_PERCENTILE) 
  
  
 def slice_staves(gray: np.ndarray, boxes: list[StaffBox]) -> list[np.ndarray]:
-    """Crop every staff, keeping each one away from its neighbours' ink."""
+    """Crop every staff, keeping each one away from its neighbours' ink.
+ 
+    A staff found at its own angle is cropped from a copy rotated by that
+    angle, so a tilted system is level in its strip.
+    """
+    rotated: dict[float, np.ndarray] = {}
     strips = []
     for index, box in enumerate(boxes):
-        keep_top = (boxes[index - 1].bottom + box.top) / 2 if index > 0 else -np.inf
-        keep_bottom = (
-            (box.bottom + boxes[index + 1].top) / 2 if index + 1 < len(boxes) else np.inf
+        level = abs(box.angle) < 0.05
+        previous = boxes[index - 1] if index else None
+        following = boxes[index + 1] if index + 1 < len(boxes) else None
+        neighbours_level = (previous is None or abs(previous.angle) < 0.05) and (
+            following is None or abs(following.angle) < 0.05
         )
-        strips.append(crop_staff(gray, box, keep_top, keep_bottom))
+        if level and neighbours_level:
+            keep_top = (previous.bottom + box.top) / 2 if previous is not None else -np.inf
+            keep_bottom = (box.bottom + following.top) / 2 if following is not None else np.inf
+            source = gray
+        else:
+            keep_top, keep_bottom = -np.inf, np.inf
+            source = rotated.get(box.angle)
+            if source is None:
+                source = gray if level else rotate_white(gray, box.angle)
+                rotated[box.angle] = source
+        strips.append(crop_staff(source, box, keep_top, keep_bottom))
     return strips
  
  

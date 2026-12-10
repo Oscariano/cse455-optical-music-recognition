@@ -28,8 +28,8 @@ class CaptureCancelled(Exception):
     """The user closed the capture window (q or Esc)."""
 
 
-def open_camera(device_index: int = 0, width: int = 1280, height: int = 720) -> cv2.VideoCapture:
-    """Open a webcam and ask for 1280x720 so five staff lines do not blur together."""
+def open_camera(device_index: int = 0, width: int = 1920, height: int = 1080) -> cv2.VideoCapture:
+    """Open a webcam and ask for 1920x1080 so a page of staves stays sharp."""
     cap = cv2.VideoCapture(device_index)
     if not cap.isOpened():
         raise RuntimeError(
@@ -41,25 +41,45 @@ def open_camera(device_index: int = 0, width: int = 1280, height: int = 720) -> 
     return cap
 
 
+def _contract_canvas(width: int, height: int) -> tuple[int, int]:
+    """1080p when the frame is already larger than 720p, otherwise 720p."""
+    if width > 1280 or height > 720:
+        return 1920, 1080
+    return 1280, 720
+
+
 def to_contract_size(frame: np.ndarray) -> np.ndarray:
     """Return a frame at an allowed RawFrame resolution (1280x720 or 1920x1080).
 
-    Most laptop cameras honor the 1280x720 request. If one does not, the frame
-    is resized to 1280x720 so Person 1 always gets a contract-sized image.
+    The picture is scaled uniformly and padded with white. Stretching a portrait
+    page out to 16:9 squashes staff gaps together and drops lines.
     """
     height, width = frame.shape[:2]
     if (width, height) in ALLOWED_RESOLUTIONS:
         return frame
-    return cv2.resize(frame, (1280, 720), interpolation=cv2.INTER_AREA)
+    target_w, target_h = _contract_canvas(width, height)
+    scale = min(target_w / width, target_h / height)
+    new_w = max(1, int(round(width * scale)))
+    new_h = max(1, int(round(height * scale)))
+    interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC
+    resized = cv2.resize(frame, (new_w, new_h), interpolation=interpolation)
+    canvas = np.full((target_h, target_w, frame.shape[2]), 255, dtype=frame.dtype)
+    x0 = (target_w - new_w) // 2
+    y0 = (target_h - new_h) // 2
+    canvas[y0 : y0 + new_h, x0 : x0 + new_w] = resized
+    return canvas
 
 
 def guide_box(width: int, height: int) -> tuple[int, int, int, int]:
-    """The alignment box (x0, y0, x1, y1): wide and short, sized for 1-2 staves."""
-    box_w = int(width * 0.84)
-    box_h = int(height * 0.46)
+    """The alignment box (x0, y0, x1, y1): tall enough for a whole page of staves.
+
+    Margins stay clear of the status line above the box and the key hints below it.
+    """
+    box_w = int(width * 0.90)
+    top = max(72, int(height * 0.07))
+    bottom = max(48, int(height * 0.06))
     x0 = (width - box_w) // 2
-    y0 = (height - box_h) // 2
-    return x0, y0, x0 + box_w, y0 + box_h
+    return x0, top, x0 + box_w, top + (height - top - bottom)
 
 
 def draw_guide(frame: np.ndarray, status: str = "", progress: float = 0.0) -> np.ndarray:
@@ -77,22 +97,30 @@ def draw_guide(frame: np.ndarray, status: str = "", progress: float = 0.0) -> np
     color = (80, 220, 80) if progress >= 1.0 else (0, 200, 255)
     cv2.rectangle(view, (x0, y0), (x1, y1), color, 2)
 
-    # Two faint 5-line staff guides showing roughly how big a staff should look.
+    # Faint staff guides show that a whole page belongs in the box, not one system.
     overlay = view.copy()
     box_h = y1 - y0
-    for staff in range(2):
-        top = y0 + int(box_h * (0.18 + staff * 0.45))
-        gap = max(4, int(box_h * 0.035))
+    count = 6
+    line_gap = max(3, int(box_h * 0.012))
+    staff_h = 4 * line_gap
+    free = box_h - count * staff_h
+    if free < count + 1:
+        line_gap = max(2, box_h // (count * 6))
+        staff_h = 4 * line_gap
+        free = max(0, box_h - count * staff_h)
+    gap = free / (count + 1)
+    for staff in range(count):
+        top = int(y0 + gap + staff * (staff_h + gap))
         for line in range(5):
-            y = top + line * gap
-            cv2.line(overlay, (x0 + 20, y), (x1 - 20, y), (255, 255, 255), 1, cv2.LINE_AA)
+            y = min(y1 - 2, top + line * line_gap)
+            cv2.line(overlay, (x0 + 16, y), (x1 - 16, y), (255, 255, 255), 1, cv2.LINE_AA)
     view = cv2.addWeighted(overlay, 0.35, view, 0.65, 0)
 
     if progress > 0:
         bar_w = int((x1 - x0) * min(progress, 1.0))
         cv2.rectangle(view, (x0, y1 + 8), (x0 + bar_w, y1 + 14), color, -1)
 
-    _text(view, "Hold 1-2 staves inside the box, fill its width", (x0, y0 - 14))
+    _text(view, "Fit the whole page inside the box", (x0, y0 - 16))
     _text(view, "SPACE capture | A auto-capture | F flip | Q quit", (16, height - 16), scale=0.55)
     if status:
         _text(view, status, (16, 32), color=(0, 200, 255))

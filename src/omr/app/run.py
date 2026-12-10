@@ -129,7 +129,8 @@ def render_static(result: PipelineResult, width: int = _PANEL_W) -> tuple[np.nda
         row = np.full((strip.shape[0] + 12, width, 3), 255, np.uint8)
         row[6:6 + strip.shape[0], 12:12 + strip.shape[1]] = cv2.cvtColor(strip, cv2.COLOR_GRAY2BGR)
         blocks.append(row)
-        lines = _wrap(" ".join(staves.get(index, [])) or "(no tokens)", width // 8)
+        label = f"staff {index + 1}: " + (" ".join(staves.get(index, [])) or "(no tokens)")
+        lines = _wrap(label, width // 8)
         text = np.full((18 * len(lines) + 10, width, 3), 255, np.uint8)
         for i, line in enumerate(lines):
             _put(text, line, (12, 18 + 18 * i), 0.45, (90, 60, 20))
@@ -199,6 +200,19 @@ def start_playback(result: PipelineResult, midi_out, state: PlayState, lead_in: 
     return thread
 
 
+def _fit_result(image: np.ndarray, max_height: int = 900) -> np.ndarray:
+    """Shrink a tall stack of staves so every line is on screen at once."""
+    height, width = image.shape[:2]
+    if height <= max_height:
+        return image
+    scale = max_height / height
+    return cv2.resize(
+        image,
+        (max(1, int(round(width * scale))), max_height),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
 def show_result(result: PipelineResult, midi_out) -> str:
     """Show slices/tokens/piano roll and play. Returns 'capture' or 'quit'."""
     base, roll_y = render_static(result)
@@ -207,7 +221,8 @@ def show_result(result: PipelineResult, midi_out) -> str:
         start_playback(result, midi_out, state)
     try:
         while True:
-            cv2.imshow(RESULT_WINDOW, render_roll(base, roll_y, result.playback, state, time.perf_counter()))
+            frame = render_roll(base, roll_y, result.playback, state, time.perf_counter())
+            cv2.imshow(RESULT_WINDOW, _fit_result(frame))
             key = cv2.waitKey(15) & 0xFF
             if key in (ord("q"), 27):
                 return "quit"
@@ -283,7 +298,7 @@ def main(argv: list[str] | None = None) -> None:
         except BlurryFrameError:
             return "Too blurry - hold the sheet still and try again"
         except NoStavesFoundError:
-            return "No staff found - fit 1-2 staves inside the box"
+            return "No staff found - fit the whole page inside the box"
 
     try:
         if args.image:
