@@ -37,8 +37,9 @@ Staff strips are grayscale PNG files, height exactly 128, white background (255)
 ```bash
 uv sync
 uv run python scripts/validate_contracts.py
+uv run python -m omr.model.train
 ```
 
-`uv sync` installs the locked environment, including the dev dependency `jsonschema`. Run tools with `uv run`.
+`uv sync` installs the locked environment, including the dev dependency `jsonschema`. Run tools with `uv run`. The train command uses Person 3's Camera-PrIMuS loader and writes `checkpoints/staff_recognizer.pt`.
 
 Runtime directories `captures/`, `slices/`, `output/`, `data/camera-primus/`, and `checkpoints/` are gitignored. The Day 1 fixtures live under `mocks/` (`raw_frame.json`, `sample_webcam.png`, `page_slices.json`, two 128px staff PNGs, `token_sequence.json`, `midi_playback.json`, and `sample.mid`), so each person can develop before the other stages exist.
