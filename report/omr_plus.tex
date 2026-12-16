@@ -1,0 +1,466 @@
+\documentclass{article}
+
+\usepackage{nips15submit_e,times}
+\usepackage{amsmath}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+\usepackage{graphicx}
+\graphicspath{{figures/}{report/figures/}}
+\hypersetup{breaklinks=true}
+\hyphenation{de-ter-min-is-tic}
+
+\title{Optimal Music Recognition Plus}
+
+\author{
+Daniel Fanaru \\
+University of Washington \\
+CSE 455 \\
+\And
+Justin Kim \\
+University of Washington \\
+CSE 455 \\
+\AND
+Oscar Song \\
+University of Washington \\
+CSE 455 \\
+\And
+Vainavi Thakkar \\
+University of Washington \\
+CSE 455 \\
+}
+
+\nipsfinalcopy
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Optical music recognition can turn a printed sheet held in front of a webcam
+into notes a musician can hear. We built a local pipeline for monophonic
+printed music: a desktop webcam captures the page, a computer-vision stage
+slices it into staff strips, and a spatial transformer followed by a
+convolutional recurrent network reads each strip as a sequence of
+Camera-PrIMuS semantic tokens. A deterministic parser turns those tokens into
+MIDI and streams them to a virtual port. Trained on the distorted
+Camera-PrIMuS images, the recognizer reaches a symbol error rate of 2.70\%
+on the held-out test split, which is a symbol accuracy of 97.30\%. On the
+same corpus and the same semantic encoding, the published convolutional
+recurrent baseline reports 3.4\% symbol error when both training and test
+images carry camera distortions.
+\end{abstract}
+
+\section{Introduction}
+
+Reading a page of music by eye and then playing it is slow when the goal is
+simply to hear the line. The system described here closes that gap for a
+restricted but useful case: one monophonic printed part, photographed by the
+webcam on the same computer that will play the result. The user holds the
+sheet in an on-screen guide. The program keeps an unmirrored frame, rejects a
+blurry grab, flattens the lighting, cuts the page into staff strips, and
+recognizes each strip as a sequence of musical symbols. Those symbols become
+timed MIDI notes on a virtual port named \texttt{OMR\_Live\_Out}, which a
+digital audio workstation can arm as an instrument input.
+
+The recognizer is trained from scratch on Camera-PrIMuS, a corpus of
+87{,}678 real monophonic incipits whose images have been distorted to look
+like camera photographs~\cite{calvo2018camera,primus}. Each staff image is
+paired with a semantic token string such as \texttt{clef-G2},
+\texttt{keySignature-FM}, and \texttt{note-C4\_quarter}. We follow the
+end-to-end setup of that work, a convolutional recurrent network trained with
+connectionist temporal classification, and we place an affine spatial
+transformer in front of it so that a small residual tilt can be corrected
+before the classifier runs. On the semantic test split the symbol error rate
+is 2.70\%, a little lower than the 3.4\% reported for the same encoding under
+camera distortions~\cite{calvo2018camera}.
+
+\section{Related Work}
+
+Most optical music recognition systems are pipelines of document analysis.
+A survey of that tradition separates binarization, staff detection and
+removal, symbol classification, and a later stage that rebuilds musical
+meaning from the detected primitives~\cite{rebelo2012}. Each stage needs its
+own labels, and an error in staff-line removal or in a bounding box is
+difficult to repair once the symbols have been cut apart.
+
+End-to-end models replace that stack with one network that maps a staff image
+directly to a symbol sequence. Calvo-Zaragoza and Rizo introduced the Printed
+Images of Music Staves (PrIMuS) corpus for this setting: 87{,}678 incipits
+from RISM, engraved in several music fonts and encoded both as semantic
+tokens, which carry pitch and duration, and as agnostic pictograms, which
+carry only shape and staff position~\cite{calvo2018e2e,primus}. Camera-PrIMuS
+adds a second image of each incipit, warped with a fixed sequence of
+GraphicsMagick filters (implode, shear, shade, rotate, noise, motion blur,
+and others) so that the photograph is no longer a clean render~\cite{calvo2018camera}.
+Their model rescales every staff to a height of 128 pixels, runs four
+convolutional layers and two bidirectional LSTM layers, and trains with
+connectionist temporal classification so that the loss can align a variable
+length image to a variable length token string without frame-level
+labels~\cite{graves2006}. Greedy decoding then collapses repeated labels and
+drops the blank. On distorted images, that network reaches 3.4\% symbol error
+and 38.3\% sequence error for the semantic encoding, and 1.6\% symbol error
+for the smaller agnostic alphabet~\cite{calvo2018camera}.
+
+A spatial transformer learns a coordinate warp inside the network and
+resamples the image before the rest of the model sees it~\cite{jaderberg2015}.
+An affine transformer is a small version of that idea: six parameters describe
+rotation, scale, shear, and translation. Camera-PrIMuS already contains
+rotation and shear, and a page held in front of a laptop adds a little more.
+We therefore put a lightly trained affine transformer in front of a
+convolutional recurrent recognizer, and we keep the semantic alphabet so that
+the tokens can be played without a second interpretation stage.
+
+\section{Method}
+
+The live system is a single process on the machine that hosts the webcam and
+the audio workstation. Figure~\ref{fig:pipeline} shows the path from the frame
+to the MIDI port. Four frozen records connect the stages: a raw frame, a list
+of staff strips, a list of token sequences, and a list of sounding notes.
+The same page identifier is copied from stage to stage, so one capture can be
+traced through the chain.
+
+\begin{figure}[t]
+\centering
+\small
+\begin{tabular}{ccccc}
+\fbox{\parbox{0.92in}{\centering Webcam\\frame}} &
+$\rightarrow$ &
+\fbox{\parbox{1.05in}{\centering Cleanup\\and deskew}} &
+$\rightarrow$ &
+\fbox{\parbox{1.05in}{\centering Staff strips\\(height 128)}} \\[4pt]
+& & & & $\downarrow$ \\[2pt]
+\fbox{\parbox{0.92in}{\centering Virtual\\MIDI port}} &
+$\leftarrow$ &
+\fbox{\parbox{1.05in}{\centering Sounding\\MIDI events}} &
+$\leftarrow$ &
+\fbox{\parbox{1.05in}{\centering Affine STN\\and CRNN}} \\
+\end{tabular}
+\caption{Live pipeline from a desktop webcam frame to a virtual MIDI port.
+The recognizer emits Camera-PrIMuS semantic tokens, and the parser turns
+those tokens into timed notes.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{Capture, illumination, and deskew}
+
+The camera is opened at 1920$\times$1080 and the saved frame is letterboxed,
+without stretching, onto either 1920$\times$1080 or 1280$\times$720. A preview
+window draws a guide large enough for a page of staves. The user captures
+with the space bar, or the program captures by itself once the mean absolute
+difference between frames stays below 2.5 gray levels for 1.5 seconds. If the
+preview is mirrored, a key flips it before the frame is written. The saved
+image is always unmirrored, because a backwards treble clef would make every
+later prediction meaningless. A frame whose Laplacian variance is below 80 is
+rejected and the user is asked to hold still.
+
+Illumination is corrected without binarizing. A morphological closing with a
+35$\times$35 elliptical kernel removes ink thinner than the kernel and leaves
+a map of the paper's lighting; a Gaussian blur softens the seams of that map.
+Figure~\ref{fig:blur} is this map on a photographed page. Dividing the
+grayscale frame by the map, then applying a mild contrast-limited adaptive
+histogram equalization (clip limit 1.5, 8$\times$8 tiles), lifts the paper
+toward white and keeps the soft gray edges that Camera-PrIMuS uses.
+Figure~\ref{fig:illumination} is that corrected frame.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{03_background_blur.png}
+\caption{Blurred estimate of the paper lighting on a photographed page. A
+$35\times35$ closing removes the staff lines, and a Gaussian blur softens
+what remains. Noteheads larger than the kernel stay as faint spots.}
+\label{fig:blur}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{04_illumination_normalized.png}
+\caption{The same page after division by the lighting map and
+contrast-limited adaptive histogram equalization. The paper is closer to
+white, and the ink is left as soft gray.}
+\label{fig:illumination}
+\end{figure}
+
+Global tilt is estimated from the staff lines themselves. On a smaller copy
+of the ink mask, a search scores each candidate angle by the squared
+differences of the horizontal projection profile: level lines pile their ink
+into a few rows, and a tilt spreads it out. The search steps by one degree
+over $\pm 15^{\circ}$ and then by a tenth of a degree around the best coarse
+angle. The page is rotated, with a white border, only when the estimated tilt
+lies between $0.5^{\circ}$ and $15^{\circ}$. A smaller angle would blur the
+ink for no benefit, and a larger one means the sheet is outside the guide.
+
+\subsection{Staff slicing}
+
+Staff lines are the long horizontal strokes on the page. A threshold keeps
+pixels darker than both Otsu's level and a fixed ink level, and a wide
+horizontal opening removes noteheads, stems, and text. The row sums of this
+mask, smoothed with a short Gaussian, yield one peak per line. A window of
+five peaks is accepted as a staff when its four gaps are each within 35\% of
+their median, so a stray text line is skipped and the window slides down by
+one. The horizontal extent of a staff is the span of columns that cross at
+least three of its lines.
+
+Detection runs on a copy resized so that the staff space, the gap between two
+lines, is about 16 pixels. That makes the same pixel thresholds work whether
+the page is close to the lens or far from it. A photographed sheet is often
+not one rotation: after the page is levelled, individual staves can still
+slant. Those staves are recovered from Hough segments that share an angle,
+checked to be darker than the paper, and rotated level on their own. Staves
+are ordered from top to bottom. Figure~\ref{fig:staves} marks the two staves
+found on the photographed page after that page rotation.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{07_staves_boxed.png}
+\caption{Detected staff extents on the deskewed page. Each box follows the
+five staff lines. The lower staff is still slanted, so its box follows that
+slant. The crop sent to the recognizer adds padding around these lines and
+then levels the strip.}
+\label{fig:staves}
+\end{figure}
+
+Each crop keeps 2.5 staff spaces above the top line and below the bottom
+line, which is enough for ledger lines and stems, and it stops at the halfway
+point toward a neighboring staff so that foreign ink is not included. A
+further small rotation levels the crop if it is still tilted by at least
+$0.2^{\circ}$ and at most $3^{\circ}$. The crop is rescaled to a height of
+exactly 128 pixels with the aspect ratio preserved, and the paper brightness,
+taken as the 75th percentile, is scaled to 255. The strip stays grayscale,
+white paper and dark ink, and is at least 8 pixels wide. The recognizer
+rejects anything narrower.
+
+\subsection{Spatial transformer and sequence model}
+
+A staff strip is a float tensor of shape $(1, 128, W)$ with values in
+$[0, 1]$. The recognizer is the composition of an affine spatial transformer
+and a convolutional recurrent network.
+
+The transformer predicts a $2 \times 3$ matrix $\theta$. Its localization
+network is two $5 \times 5$ convolutions, with 16 and 32 channels, each
+followed by a ReLU and a stride-2 pool, then an adaptive average pool to
+$4 \times 16$ so that any width $W \geq 4$ yields the same feature size. Two
+linear layers map those features to the six entries of $\theta$. The last
+layer is initialized at the identity,
+\begin{equation}
+\theta_0 = \begin{pmatrix} 1 & 0 & 0 \\ 0 & 1 & 0 \end{pmatrix},
+\end{equation}
+by setting its weight to zero and its bias to $(1, 0, 0, 0, 1, 0)$. The
+rectified image is the bilinear sample of the input on the grid of $\theta$,
+with border padding so that a small shift copies edge pixels instead of
+inventing black ink. During training this last layer uses one tenth of the
+base learning rate. The rest of the model steps at $10^{-3}$, and the
+identity head steps at $10^{-4}$, so the transformer starts as a pass-through
+and only gradually rotates or shears a strip. Figure~\ref{fig:stn} is the
+trained warp on the two strips cut from the photographed page.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{staves_stn_compare.png}
+\caption{Affine spatial transformer on the two 128-pixel staff strips. In
+each pair the input is above the gray bar and the resampled strip is below.
+On this page the learned warp is a small stretch and shift.}
+\label{fig:stn}
+\end{figure}
+
+Training minimizes the connectionist temporal classification
+loss~\cite{graves2006}, with the blank at index 0 and with impossible
+alignments contributing zero. At evaluation, greedy decoding takes the
+argmax at each time step, collapses consecutive repeats, and drops the blank.
+A prefix beam search of width 8 is implemented for inference, and the numbers
+in Section~\ref{sec:experiments} use the greedy path, as the Camera-PrIMuS
+baseline does.
+
+On the training set only, each unpadded strip is augmented to look more like
+a webcam crop: a rotation drawn from $\pm 4^{\circ}$ with white fill, a
+Gaussian blur of kernel size 3 or 5, a downscale to between 60\% and 90\% of
+the original size followed by an upsample back, brightness and contrast
+jitter of up to 0.2, and up to 24 pixels of white padding on either side.
+The augmented strip is padded with white to the batch width and scaled so
+that paper is 1 and ink is near 0.
+
+\subsection{Tokens to sounding MIDI}
+
+Semantic tokens already name a pitch in scientific notation, so the parser
+does not recompute pitch from the clef. It still tracks the clef, the key
+signature, and the time signature as it walks the staves from top to bottom.
+A major or minor key fills in the accidentals that the token omits. An
+accidental written on a note lasts until the next barline and is then
+forgotten. Rests and multi-measure rests advance the clock without emitting a
+note. A \texttt{tie} between two identical pitches extends the duration of
+the note already sounding, rather than striking it again. Durations from a
+quadruple whole note down to a hundred-twenty-eighth, including dotted
+values, are converted to beats and then to seconds. The tempo defaults to
+120 beats per minute, and every note is written at velocity 90. A token the
+parser does not recognize is skipped, so a stray CTC label does not abort
+playback. The output is a standard MIDI file together with a list of notes,
+each with a pitch, a velocity, a start time, and a duration. The scheduler
+sends note-on ($0\mathrm{x}90$) at the start and note-off ($0\mathrm{x}80$)
+at the end, using a short spin near each deadline so that the messages stay
+close to the score's timing.
+
+\section{Experiments}
+\label{sec:experiments}
+
+\subsection{Data and training}
+
+Camera-PrIMuS contains 87{,}678 incipits~\cite{calvo2018camera}. The loader
+prefers the distorted photograph of each incipit and falls back to a clean
+render only when that file is absent, so the training distribution matches
+the camera condition of the baseline. A CRC-32 hash of the sample id assigns
+the incipit to a stable 80/10/10 split: 70{,}298 training, 8{,}732
+validation, and 8{,}648 test images. The semantic vocabulary collected from
+these files has 1{,}781 symbols. With the CTC blank, the classifier has
+1{,}782 classes.
+
+The model was trained for 10 epochs on a GPU with Adam for 5 hours, batch size 8, and
+base learning rate $10^{-3}$. The checkpoint is the epoch with the lowest
+validation symbol error, not the last epoch. Symbol error is the total
+Levenshtein distance between reference and hypothesis, divided by the number
+of reference tokens:
+\begin{equation}
+\mathrm{SER}
+= \frac{\sum_i d(y_i, \hat{y}_i)}{\sum_i |y_i|}.
+\label{eq:ser}
+\end{equation}
+An empty reference paired with an empty hypothesis scores zero. This is the
+symbol error rate defined for Camera-PrIMuS~\cite{calvo2018camera}. Sequence
+error, the fraction of staves with any mistake, was not recorded.
+
+\subsection{Results}
+
+Validation symbol error fell from 49.78\% after the first epoch to 5.03\%
+after the second, then improved slowly. The best validation error was
+2.74\% at epoch 9. Epoch 10 was slightly worse, at 2.94\%, and was not the
+saved checkpoint. Reloading that checkpoint and evaluating it on the test
+split, without augmentation, gave a test loss of 0.1174 and a test symbol
+error of 2.70\%. Symbol accuracy, one minus the symbol error rate, is
+97.30\%.
+
+Table~\ref{tab:ser} places this number next to the published baseline. The
+relevant entry is the semantic column of their distortions-to-distortions
+experiment: a symbol error of 3.4\%, or a symbol accuracy of 96.6\%, and a
+sequence error of 38.3\%~\cite{calvo2018camera}. Our test error is 0.7
+percentage points lower. The agnostic column of the same table is 1.6\%
+symbol error. That alphabet is smaller and does not name pitches, so it is
+not the quantity our MIDI parser consumes, and we do not treat it as the
+baseline.
+
+\begin{table}[t]
+\caption{Symbol error on Camera-PrIMuS semantic tokens. The baseline is the
+distortions-to-distortions semantic entry of Table~3 in
+Calvo-Zaragoza and Rizo~\cite{calvo2018camera}. Accuracy is $100\% - \mathrm{SER}$.}
+\label{tab:ser}
+\centering
+\begin{tabular}{lcc}
+\hline
+System & SER (\%) & Accuracy (\%) \\
+\hline
+CRNN baseline, semantic & 3.4 & 96.6 \\
+Ours, test split & 2.70 & 97.30 \\
+\hline
+\end{tabular}
+\end{table}
+
+The two systems are not an identical pair. The baseline uses four
+convolutions, two bidirectional LSTMs of size 256, Adadelta, and batches of
+16, and its width is downsampled by 4. Ours uses five convolutions, a
+bidirectional GRU, Adam, batches of 8, an affine transformer, webcam
+augmentations, and a width stride of 8. Both train and test on the distorted
+images, both predict the semantic alphabet, both decode greedily, and both
+measure symbol error by normalized edit distance. Under that comparison the
+test accuracy is a little higher.
+
+\section{Discussion}
+
+The end-to-end staff model is what made the rest of the system practical.
+Semantic tokens are already a playable score, so the MIDI stage is a
+deterministic walk over clef, key, meter, accidentals, and ties, and it does
+not have to invent pitches from bounding boxes. Matching the image polarity
+to Camera-PrIMuS mattered in the same way: the strips are grayscale, with
+white paper and dark ink, and the training images are the same. Binarizing
+the webcam frame would have thrown away the soft edges the network saw in
+training.
+
+The spatial transformer is a likely part of the improvement over the 3.4\%
+baseline. Camera-PrIMuS distortions include rotation, shear, and a wave, and
+a page in front of a webcam adds a small tilt of its own. An affine grid can
+absorb a global rotation or shear before the convolutional stack commits to
+features. Initializing that grid to the identity, and training it at a tenth
+of the base learning rate, keeps the first epochs from warping the staff off
+the canvas, which is a known failure mode when a transformer is left
+unconstrained. We did not train the same network with the transformer
+removed, so the 0.7 point gain is not an ablation. It is shared with the
+extra convolutional block, the GRU, the webcam augmentations, and the
+optimizer. The shape of the learning curve is still informative: most of the
+error disappeared in the second epoch, and the transformer had room to move
+only after the classifier had a stable target.
+
+Several limits are visible from what was measured. The 2.70\% figure is the
+error on Camera-PrIMuS staff images, which are already single-staff crops.
+It does not include failures of the blur gate, the illumination step, or the
+staff slicer on a real webcam frame. A staff that is missed, clipped through
+a ledger line, or merged with a neighbor never reaches the recognizer, and
+that error would show up as a wrong performance even if the network were
+perfect on the corpus. The parser drops a token it cannot read. That keeps a
+live demo from crashing, and it also deletes a note the network almost got
+right. The capture path assumes a printed monophonic page, held sharp and
+inside the guide, at a resolution of at least 1280$\times$720. A dense
+ten-staff page on a low-resolution webcam still collapses the five staff
+lines into a gray band, which the projection profile cannot split.
+
+Greedy decoding was enough to beat the published semantic number, and it is
+the decoder the training loop uses to compute symbol error. Beam search is
+available at inference and was not part of the reported test.
+
+\section{Future Work}
+
+Two extensions would change what the system can play. The first is the
+training distribution. Camera-PrIMuS is large, and every image is still a
+synthetic distortion of a short engraved incipit. A next collection would add
+real webcam frames of complete pages, paired with the same semantic
+transcripts, and it would include the strips our slicer actually emits, so
+that illumination, crop padding, and residual blur are inside the training
+loss rather than only in front of it. The second is the music itself. The
+present model and the present parser assume one monophonic line. Chords,
+multiple voices on a staff, and several instruments on one page need a richer
+output than a single sequence of \texttt{note} tokens, and they need a
+playback model that can sound more than one pitch at a time. With a broader
+dataset and a recognizer built for more than one instrument, the same webcam
+path could move from a single melody to a fuller score.
+
+\begin{thebibliography}{10}
+
+\bibitem{calvo2018camera}
+J.~Calvo-Zaragoza and D.~Rizo.
+Camera-PrIMuS: Neural end-to-end optical music recognition on realistic monophonic scores.
+In {\em Proceedings of the 19th International Society for Music Information Retrieval Conference}, pages 248--255, Paris, France, 2018.
+\url{https://ismir2018.ircam.fr/doc/pdfs/33_Paper.pdf}
+
+\bibitem{primus}
+J.~Calvo-Zaragoza and D.~Rizo.
+Printed Images of Music Staves (PrIMuS) and Camera-PrIMuS.
+\url{https://grfia.dlsi.ua.es/primus/}
+
+\bibitem{rebelo2012}
+A.~Rebelo, I.~Fujinaga, F.~Paszkiewicz, A.~R.~S.~Mar\c{c}al, C.~Guedes, and J.~S.~Cardoso.
+Optical music recognition: State-of-the-art and open issues.
+{\em International Journal of Multimedia Information Retrieval}, 1(3):173--190, 2012.
+
+\bibitem{calvo2018e2e}
+J.~Calvo-Zaragoza and D.~Rizo.
+End-to-end neural optical music recognition of monophonic scores.
+{\em Applied Sciences}, 8(4):606, 2018.
+
+\bibitem{graves2006}
+A.~Graves, S.~Fern\'andez, F.~Gomez, and J.~Schmidhuber.
+Connectionist temporal classification: Labelling unsegmented sequence data with recurrent neural networks.
+In {\em Proceedings of the 23rd International Conference on Machine Learning}, pages 369--376, 2006.
+
+\bibitem{jaderberg2015}
+M.~Jaderberg, K.~Simonyan, A.~Zisserman, and K.~Kavukcuoglu.
+Spatial transformer networks.
+In {\em Advances in Neural Information Processing Systems}, pages 2017--2025, 2015.
+
+\end{thebibliography}
+
+\end{document}

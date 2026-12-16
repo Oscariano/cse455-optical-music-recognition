@@ -80,6 +80,12 @@ VERTICAL_PAD_SPACES = 2.5
 HORIZONTAL_PAD_SPACES = 1.5
 # Ignore "staves" shorter than this, which are usually beams or text.
 MIN_STAFF_WIDTH_SPACES = 10
+# After the page is deskewed, one staff can still sit a few degrees off level
+# when the sheet was photographed at an angle. Projection is repeated at these
+# rotations. The outer line of a barely level staff is weaker than the
+# strongest line, so this pass accepts a slightly lower peak.
+RESIDUAL_SKEW_DEGREES = (-9.0, -6.0, -3.0, 3.0, 6.0, 9.0)
+RESIDUAL_PEAK_FRACTION = 0.28
 # Person 2's CRNN rejects strips narrower than 8px.
 MIN_STRIP_WIDTH = 8
 # This brightness percentile of a strip is taken as the paper level and
@@ -440,9 +446,12 @@ def estimate_staff_space(gray: np.ndarray, samples: int = 200) -> float | None:
     return float(near.mean())
  
  
-def _find_staves_at_scale(gray: np.ndarray) -> list[StaffBox]:
+def _find_staves_at_scale(
+    gray: np.ndarray,
+    peak_fraction: float = LINE_PEAK_FRACTION,
+) -> list[StaffBox]:
     mask = line_mask(gray)
-    rows = find_line_rows(projection_profile(mask))
+    rows = find_line_rows(projection_profile(mask), peak_fraction=peak_fraction)
     boxes: list[StaffBox] = []
     for lines in group_staves(rows):
         extent = staff_extent(mask, lines)
@@ -648,42 +657,78 @@ def _overlaps_staff(candidate: StaffBox, boxes: list[StaffBox]) -> bool:
     return False
 
 
+def _scaled_staves(
+    gray: np.ndarray,
+    peak_fraction: float = LINE_PEAK_FRACTION,
+) -> list[StaffBox]:
+    """Staves from the horizontal projection, in ``gray``'s coordinates."""
+    space = estimate_staff_space(gray)
+    scale = 1.0 if space is None else float(np.clip(TARGET_SPACE / space, MIN_SCALE, MAX_SCALE))
+    if abs(scale - 1.0) < 0.05:
+        return _find_staves_at_scale(gray, peak_fraction)
+    interpolation = cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA
+    work = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=interpolation)
+    return [
+        StaffBox(
+            line_rows=[row / scale for row in box.line_rows],
+            x0=int(round(box.x0 / scale)),
+            x1=int(round(box.x1 / scale)),
+        )
+        for box in _find_staves_at_scale(work, peak_fraction)
+    ]
+
+
+def _mark_rotated_staff(shape: tuple[int, int], box: StaffBox, angle: float) -> StaffBox:
+    """Record that ``box`` was measured in ``rotate_white(image, angle)``."""
+    matrix, _, _ = _rotation(shape, angle)
+    full = np.eye(3, dtype=np.float64)
+    full[:2] = np.asarray(matrix, dtype=np.float64)
+    inverse = np.linalg.inv(full)[:2].astype(np.float32)
+    mid_x = (box.x0 + box.x1) / 2.0
+    points = np.array([[mid_x, box.top], [mid_x, box.bottom]], dtype=np.float32)
+    mapped = cv2.transform(points.reshape(-1, 1, 2), inverse).reshape(-1, 2)
+    top, bottom = sorted((float(mapped[0, 1]), float(mapped[1, 1])))
+    box.angle = float(angle)
+    box.anchor_top = top
+    box.anchor_bottom = bottom
+    return box
+
+
+def _extra_space(box: StaffBox) -> float:
+    if box.anchor_bottom is not None and box.anchor_top is not None:
+        return (box.anchor_bottom - box.anchor_top) / 4
+    return box.space
+
+
+def _keep_extra(extra: StaffBox, boxes: list[StaffBox], reference: float | None) -> bool:
+    if reference is not None and not 0.6 * reference <= _extra_space(extra) <= 1.45 * reference:
+        return False
+    return not _overlaps_staff(extra, boxes)
+
+
 def find_staves(gray: np.ndarray) -> list[StaffBox]:
     """Locate every 5-line staff in a cleaned frame, top to bottom.
  
     Detection runs on a copy resized so the staff space is ``TARGET_SPACE``
     pixels. Staves that are still tilted after the page deskew (a screen
-    photographed at an angle) are found from their own line angle and
-    levelled individually. Boxes from the level pass stay in the original
-    image's coordinates.
+    photographed at an angle) are found from their own line angle, and again
+    by repeating the projection at a few residual rotations. Each of those
+    staves is levelled on its own. Boxes from the level pass stay in the
+    original image's coordinates.
     """
-    space = estimate_staff_space(gray)
-    scale = 1.0 if space is None else float(np.clip(TARGET_SPACE / space, MIN_SCALE, MAX_SCALE))
-    if abs(scale - 1.0) < 0.05:
-        boxes = _find_staves_at_scale(gray)
-    else:
-        interpolation = cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA
-        work = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=interpolation)
-        boxes = [
-            StaffBox(
-                line_rows=[row / scale for row in box.line_rows],
-                x0=int(round(box.x0 / scale)),
-                x1=int(round(box.x1 / scale)),
-            )
-            for box in _find_staves_at_scale(work)
-        ]
+    boxes = _scaled_staves(gray)
     reference = float(np.median([box.space for box in boxes])) if boxes else None
     for extra in _slanted_staves(gray):
-        if reference is not None:
-            extra_space = (
-                (extra.anchor_bottom - extra.anchor_top) / 4
-                if extra.anchor_bottom is not None
-                else extra.space
-            )
-            if not 0.6 * reference <= extra_space <= 1.45 * reference:
-                continue
-        if not _overlaps_staff(extra, boxes):
+        if _keep_extra(extra, boxes, reference):
             boxes.append(extra)
+    for angle in RESIDUAL_SKEW_DEGREES:
+        rotated = rotate_white(gray, angle)
+        for extra in _scaled_staves(rotated, RESIDUAL_PEAK_FRACTION):
+            _mark_rotated_staff(gray.shape, extra, angle)
+            if _keep_extra(extra, boxes, reference):
+                boxes.append(extra)
+                if reference is None:
+                    reference = _extra_space(extra)
     boxes.sort(key=lambda box: box.reading_top())
     return boxes
  
